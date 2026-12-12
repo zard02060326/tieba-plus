@@ -266,13 +266,13 @@ enum TiebaThreadAPI {
   /// 判定服务端是否返回了「异常空评论」：主贴显示有回复（replyNum > 0），非只看楼主第 1 页却只回吐了楼主楼。
   private static func hasMissingReplies(_ result: TiebaThreadPage, page: Int, seeLz: Bool) -> Bool {
     guard page == 1, !seeLz, (result.thread?.replyNum ?? 0) > 0 else { return false }
-    let opId = result.posts.first(where: { $0.floor == 1 })?.id ?? result.posts.first?.id
+    let opId = result.posts.first(where: { $0.floor == 1 })?.id
     let replyCount = result.posts.filter { $0.id != opId }.count
     return replyCount == 0
   }
 
-  /// 拉取并校验帖子页：若首屏非只看楼主出现「replyNum > 0 但回复列表为空」，依次自动回退
-  /// `postId = nil`（消除失效/楼中楼 pid 定位截断）与 `sort = .asc`（消除热门排序索引延迟导致空评）。
+  /// 异常空评论只尝试移除失效定位锚点，始终保留用户选择的排序。
+  /// 不把正序数据冒充热门并缓存，否则下一页会混用两种顺序。
   private static func fetchValidatedPage(
     threadId: String,
     page: Int,
@@ -308,20 +308,6 @@ enum TiebaThreadAPI {
       bestPage = noPidPage
     }
 
-    if hasMissingReplies(bestPage, page: page, seeLz: seeLz), sort == .hot,
-       let ascData = try? await fetchRawPageData(
-         threadId: threadId,
-         page: page,
-         postId: nil,
-         seeLz: seeLz,
-         sort: .asc
-       ),
-       let ascPage = try? await decodePageData(ascData, threadId: threadId, page: page),
-       ascPage.posts.count > bestPage.posts.count {
-      bestData = ascData
-      bestPage = ascPage
-    }
-
     return (bestData, bestPage)
   }
 
@@ -333,6 +319,7 @@ enum TiebaThreadAPI {
     sort: TiebaThreadSort
   ) -> TiebaPageCacheScope {
     let pageKey = [
+      "reply-sort-v2",
       threadId,
       String(page),
       postId ?? "",
@@ -504,8 +491,11 @@ enum TiebaThreadAPI {
     var posts = data.postList.map { post($0, threadId: threadId, users: users) }
     // firstFloorPost 恒并入头部（倒序时楼主楼可能只在这里下发）；按 id 去重。
     if data.hasFirstFloorPost, data.firstFloorPost.id != 0 || !data.firstFloorPost.content.isEmpty {
-      let first = post(data.firstFloorPost, threadId: threadId, users: users)
-      if !posts.contains(where: { $0.id == first.id }) {
+      var first = post(data.firstFloorPost, threadId: threadId, users: users)
+      first.floor = 1
+      if let index = posts.firstIndex(where: { $0.id == first.id }) {
+        posts[index].floor = 1
+      } else {
         posts.insert(first, at: 0)
       }
     }
@@ -527,10 +517,14 @@ enum TiebaThreadAPI {
     }
 
     let current = data.page.currentPage > 0 ? Int(data.page.currentPage) : max(page, 1)
-    let total = data.page.totalPage > 0 ? Int(data.page.totalPage) : Int(data.page.totalCount)
+    // totalCount 是条数，不是页数；proto3 的 hasMore_p 没有 presence 位。
+    let pageSize = data.page.pageSize > 0 ? Int(data.page.pageSize) : 15
+    let totalCount = max(0, Int(data.page.totalCount))
+    let estimatedPages = totalCount / pageSize + (totalCount % pageSize == 0 ? 0 : 1)
+    let total = data.page.totalPage > 0 ? Int(data.page.totalPage) : estimatedPages
     result.current = current
-    result.total = total
-    result.hasMore = total > 0 ? current < total : data.page.hasMore_p == 1
+    result.total = max(current, total)
+    result.hasMore = data.page.hasMore_p == 1 || current < total
     return result
   }
 

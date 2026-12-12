@@ -948,8 +948,13 @@ public final class TiebaKindListContentView: UIView {
       [weak self] cell, indexPath, item in
       guard let self else { return }
       Self.prepareCellForReuse(cell)
-      cell.onPostEvent = { [weak self] event in
-        self?.onPostEvent?(indexPath.item, event)
+      cell.onPostEvent = { [weak self, weak cell] event in
+        guard let self, let cell,
+              let currentPath = self.collectionView.indexPath(for: cell),
+              let currentItem = self.dataSource.itemIdentifier(for: currentPath),
+              currentItem.pageKey == self.pageKey
+        else { return }
+        self.onPostEvent?(currentPath.item, event)
       }
       cell.applyPalette(self.palette)
       cell.apply(pageKey: item.pageKey, index: item.index)

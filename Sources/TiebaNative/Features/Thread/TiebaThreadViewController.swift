@@ -34,6 +34,9 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
   /// 回复排序（三档：热门/正序/倒序）。默认热门——服务端三档里热门是"按热度看帖"
   /// 最常用的入口，正/倒序是浏览顺序。
   private var sort: TiebaThreadSort = .hot
+  // 对应已经接受的数据，不跟随尚未成功的筛选请求。
+  private var displayedReplyFilter: (seeLz: Bool, sort: TiebaThreadSort)?
+  private var rowContentRevision = 0
   private var isCollected: Bool
 
   private let floatingBar = TiebaThreadFloatingBar()
@@ -248,16 +251,20 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
       return
     }
     isLoading = true
+    isLoadingMore = false
     loadGeneration += 1
     let generation = loadGeneration
     if posts.isEmpty { showState(.loading) }
     Task { @MainActor in
       defer {
         // 期间被更新的代际（切排序/切只看楼主）接管：它自己收尾 isLoading。
-        if generation == self.loadGeneration { self.isLoading = false }
-        self.isUserRefresh = false
-        self.list.endRefreshing()
+        if generation == self.loadGeneration {
+          self.isLoading = false
+          self.isUserRefresh = false
+          self.list.endRefreshing()
+        }
       }
+      guard generation == self.loadGeneration else { return }
       do {
         let targetPostId = self.isUserRefresh ? nil : self.postId
         let hasAnchor = !(targetPostId ?? "").isEmpty
@@ -303,39 +310,44 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
     }
   }
 
-  /// 只看楼主 / 排序：只重取回复（主贴卡与工具栏整块不动，也不出现骨架）。
-  /// 与 reload() 的区别只有两点：keepMain（不覆盖钉住的主贴）与不换页键。
+  /// 只换回复，保留主贴；筛选失败时回到数据真正所属的那一对条件。
   private func reloadReplies() {
-    // 点了就换：作废在飞的旧请求（代际自增）而不是被 isLoading 挡回去——挡回去的话
-    // 药丸已显示新档位、列表还是上一次的内容（用户实证"残留切换前的内容"）。
     pendingLocatePostId = nil
     postId = nil
     loadGeneration += 1
     let generation = loadGeneration
+    let requestedSeeLz = seeLz
+    let requestedSort = sort
     isLoading = true
-    // 换档要等一次服务端往返（~1.3s）：期间挂个 spinner 药丸，否则点完界面毫无反应
-    //（用户实证"没有加载动画"）。
+    isLoadingMore = false
     pill.show(text: "正在加载", progress: nil)
     Task { @MainActor in
       defer {
-        if generation == self.loadGeneration { self.isLoading = false }
-        self.isUserRefresh = false
-        self.list.endRefreshing()
+        if generation == self.loadGeneration {
+          self.isLoading = false
+          self.isUserRefresh = false
+          self.list.endRefreshing()
+        }
       }
+      guard generation == self.loadGeneration else { return }
       do {
         let page = try await TiebaThreadAPI.page(
           threadId: self.threadId,
           page: 1,
           postId: nil,
-          seeLz: self.seeLz,
-          sort: self.sort,
-          // 换排序/只看楼主是用户显式动作，他要的是按新档位重新拉一遍，不吃缓存。
+          seeLz: requestedSeeLz,
+          sort: requestedSort,
           preferCache: false
         )
         self.apply(page, replacing: true, generation: generation, keepMain: true)
         if generation == self.loadGeneration { self.pill.hide() }
       } catch {
         guard generation == self.loadGeneration else { return }
+        if let displayed = self.displayedReplyFilter {
+          self.seeLz = displayed.seeLz
+          self.sort = displayed.sort
+          self.publish(fresh: false)
+        }
         self.pill.showResult(success: false, text: "加载失败")
       }
     }
@@ -348,9 +360,9 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
     let generation = loadGeneration
     Task { @MainActor in
       defer {
-        self.isLoadingMore = false
-        // 代际不符 = 期间已整页替换（只看楼主/倒序/跳页）：footer 交给新代际的 apply。
+        // 旧分页不能清除新代际的加载状态。
         if generation == self.loadGeneration {
+          self.isLoadingMore = false
           self.list.footerState = self.hasMore ? .more : .none
         }
       }
@@ -377,6 +389,7 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
     pendingLocatePostId = nil
     postId = nil
     isLoading = true
+    isLoadingMore = false
     loadGeneration += 1
     let generation = loadGeneration
     Task { @MainActor in
@@ -414,14 +427,15 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
     keepMain: Bool = false
   ) {
     guard generation == loadGeneration else { return }
+    displayedReplyFilter = (seeLz: seeLz, sort: sort)
     let hadNoReplies = posts.isEmpty
     var trimmed = false
     if replacing {
       thread = page.thread ?? thread
       // 楼主楼恒按 floor == 1 定位；倒序/只看楼主时服务端可能整页都不回吐楼主楼，
       // 那就保留上一份钉住的主贴（换掉 = 主贴卡整块消失，用户实证"切排序主贴没了"）。
-      if !keepMain,
-        let op = page.posts.first(where: { $0.floor == 1 }) ?? (postId == nil ? page.posts.first : nil)
+      if !keepMain || mainPost == nil,
+        let op = page.posts.first(where: { $0.floor == 1 })
       {
         mainPost = op
       }
@@ -505,6 +519,8 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
   /// 工具栏刷新 / 媒体可见性）。
   override func publish(fresh: Bool) {
     // 行来源 = 钉住的主贴（第 0 行）+ 回复；主贴卡与回复工具栏只挂在第 0 行上。
+    let generation = loadGeneration
+    let contentRevision = rowContentRevision
     let source = (mainPost.map { [$0] } ?? []) + posts
     // 纯追加判据：新行以旧行**逐行为前缀**（只比 id，O(行数) 的整数比较）。
     // 加载下一页时成立 ⇒ 驱动不换页键 ⇒ diffable 只 insert 尾部，既有 cell 不销毁。
@@ -540,12 +556,7 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
     let previousToolbar = lastPublishedToolbar
     // 页码**不进**指纹：翻页只改工具栏那行文案，主贴行的行高/plan/正文都不变。
     // 投票状态变化必须触发主贴重建（投票后计数/进度条/提交按钮高度都会变）。
-    let pollFingerprint = threadPoll.map { poll in
-      let counts = poll.options.map { "\($0.id):\($0.num)" }.joined(separator: ",")
-      let chosen = poll.polledIds.sorted().map(String.init).joined(separator: ",")
-      return "\(poll.isPolled)|\(poll.totalNum)|\(chosen)|\(counts)"
-    } ?? ""
-    let toolbarFingerprint = "\(toolbar.replyNum)|\(toolbar.seeLz)|\(toolbar.sort.rawValue)|\(pollFingerprint)"
+    let toolbarFingerprint = Self.toolbarFingerprint(toolbar, poll: threadPoll)
     let box = TiebaMutex<PreparedThreadSnapshot?>(nil)
     driver.publishPrepared(fresh: fresh, appendOnly: appendOnly) { key, width in
       var models: [TiebaPostRowModel] = []
@@ -563,11 +574,16 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
         // 内容指纹只算一次：既是模型复用判据，也是 diffable/帧高缓存的内容身份来源。
         let fingerprint = Self.postFingerprint(post)
         fingerprints[post.id] = fingerprint
-        identities.append(TiebaPostRowIdentity.make(post, fingerprint: fingerprint))
+        identities.append(Self.rowIdentity(
+          post, fingerprint: fingerprint, isMain: isMain,
+          toolbarFingerprint: toolbarFingerprint))
         // 未变行复用：同一 id、行指纹相同、宽度与主贴工具栏未变 → 上一份模型
         // 原样复用（emoji 升级缓存/plan/测量全部继承，零重测）。
         if width == previousWidth,
            let prev = previousById[post.id],
+           prev.pageKey == key,
+           prev.index == models.count,
+           prev.isMain == isMain,
            previousFingerprints[post.id] == fingerprint,
            (!isMain || toolbarFingerprint == previousToolbar)
         {
@@ -604,7 +620,13 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
       )
       box.withLock { $0 = snapshot }
     } land: { [weak self] key in
-      guard let self, let snapshot = box.withLock({ $0 }) else { return }
+      guard let self, self.loadGeneration == generation,
+            let snapshot = box.withLock({ $0 }) else { return }
+      // 点赞已改动源数据时，旧测量结果不能把乐观态覆盖回去。
+      guard self.rowContentRevision == contentRevision else {
+        self.publish(fresh: false)
+        return
+      }
       self.rowPosts = snapshot.posts
       self.lastPublishedModels = snapshot.models
       self.lastPublishedFingerprints = snapshot.fingerprints
@@ -694,6 +716,25 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
       }
     }
     return "\(post.id)|\(post.floor)|\(post.authorId)|\(post.authorName)|\(post.authorNameShow)|\(post.authorPortrait)|\(post.authorLevel)|\(post.authorLevelName)|\(post.ipLocation)|\(post.createTimeMs)|\(post.agreeNum)|\(post.isAgree)|\(post.subPostNum)|\(post.isArchivedDeleted)|\(post.content.count)|\(images)|\(post.plainText)"
+  }
+
+  private nonisolated static func toolbarFingerprint(
+    _ toolbar: TiebaPostToolbarModel, poll: TiebaThreadPoll?
+  ) -> String {
+    let pollFingerprint = poll.map { poll in
+      let counts = poll.options.map { "\($0.id):\($0.num)" }.joined(separator: ",")
+      let chosen = poll.polledIds.sorted().map(String.init).joined(separator: ",")
+      return "\(poll.isPolled)|\(poll.totalNum)|\(chosen)|\(counts)"
+    } ?? ""
+    return "\(toolbar.replyNum)|\(toolbar.seeLz)|\(toolbar.sort.rawValue)|\(pollFingerprint)"
+  }
+
+  private nonisolated static func rowIdentity(
+    _ post: TiebaThreadPost, fingerprint: String, isMain: Bool,
+    toolbarFingerprint: String
+  ) -> TiebaRowDiff.Entry.Identity {
+    let content = isMain ? "\(fingerprint)|toolbar:\(toolbarFingerprint)" : fingerprint
+    return TiebaPostRowIdentity.make(post, fingerprint: content)
   }
 
   private func toolbarModel() -> TiebaPostToolbarModel {
@@ -974,16 +1015,21 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
   /// 点赞的单行重建（乐观态与失败回滚同路径）：整页 publish 会把每层楼的富文本
   /// 装配与 TextKit 测量全部重跑一遍，而点赞只改本行的 isAgree/agreeNum。
   private func republishRow(postId: String) {
+    // 调用方已改动源数据；即使新页 Metrics 尚未就绪，也必须作废旧测量。
+    rowContentRevision += 1
     guard let index = rowPosts.firstIndex(where: { $0.id == postId }),
           let current = TiebaPostRowMetrics.shared.row(pageKey: pageKey, index: index),
+          current.pageKey == pageKey, current.index == index, current.post.id == postId,
           let updated = sourcePost(id: postId)
     else { return }
     rowPosts[index] = updated
     let key = pageKey
+    let generation = loadGeneration
+    let fingerprint = Self.postFingerprint(updated)
+    let toolbar = current.isMain ? toolbarModel() : nil
+    let toolbarSignature = Self.toolbarFingerprint(toolbarModel(), poll: thread?.poll)
     Task { @MainActor in
       let model = await Task.detached(priority: .userInitiated) {
-        // 显式保留 heroThreadId / sourceTitle / 工具栏：点赞后返回仍要命中原来的
-        // Hero 配对；convenience init 不携带 hero 身份，不能在这条热路径上丢。
         TiebaPostRowModel(
           pageKey: current.pageKey,
           index: current.index,
@@ -991,7 +1037,7 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
           isMain: current.isMain,
           canDelete: current.canDelete,
           threadAuthorId: current.threadAuthorId,
-          toolbar: current.toolbar,
+          toolbar: toolbar,
           preferences: current.preferences,
           blockFilter: current.blockFilter,
           palette: current.palette,
@@ -1002,11 +1048,31 @@ final class TiebaThreadViewController: TiebaPostListPageController, TiebaNativeS
           poll: current.poll
         )
       }.value
-      guard self.pageKey == key else { return }
+      guard self.pageKey == key, self.loadGeneration == generation,
+            self.rowPosts.indices.contains(index), self.rowPosts[index].id == postId,
+            let latest = self.sourcePost(id: postId),
+            Self.postFingerprint(latest) == fingerprint,
+            let latestModel = TiebaPostRowMetrics.shared.row(pageKey: key, index: index),
+            latestModel === current,
+            current.isMain == (self.mainPost?.id == postId),
+            Self.toolbarFingerprint(self.toolbarModel(), poll: self.thread?.poll) == toolbarSignature
+      else { return }
+      // 页码不参与内容身份，但单行后台测量期间可能已经翻页。
+      if model.isMain { model.updateToolbar(self.toolbarModel()) }
       TiebaPostRowMetrics.shared.replace(pageKey: key, index: index, model: model)
+      if let memoIndex = self.lastPublishedModels.firstIndex(where: {
+        $0.pageKey == key && $0.index == index && $0.post.id == postId
+      }) {
+        self.lastPublishedModels[memoIndex] = model
+        self.lastPublishedFingerprints[postId] = fingerprint
+      }
       self.list.setPage(
         pageKey: key,
-        identities: self.rowPosts.map { TiebaPostRowIdentity.make($0) }
+        identities: self.rowPosts.map {
+          Self.rowIdentity(
+            $0, fingerprint: Self.postFingerprint($0), isMain: self.mainPost?.id == $0.id,
+            toolbarFingerprint: toolbarSignature)
+        }
       )
     }
   }
